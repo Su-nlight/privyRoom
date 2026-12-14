@@ -1,0 +1,142 @@
+name: pct-matrix
+
+# Edit these two values before the first `docker compose up -d`.
+x-pct-settings:
+  matrix-server-name: &matrix-server-name "${SYNAPSE_SERVER_NAME:?Set SYNAPSE_SERVER_NAME in .env}"
+  postgres-password: &postgres-password "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: synapse
+      POSTGRES_PASSWORD: *postgres-password
+      POSTGRES_DB: synapse
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U synapse -d synapse"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - matrix-internal
+
+  # One-time initializer. It generates Synapse's config/signing key and
+  # adjusts the config for PostgreSQL and local-only operation.
+  synapse-init:
+    image: matrixdotorg/synapse:v1.167.0
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: |
+      if [ ! -s /data/homeserver.yaml ]; then
+        echo "Generating the initial Synapse configuration..."
+        /start.py generate
+      fi
+
+      python3 - <<'PY'
+      import os
+      import secrets
+      from pathlib import Path
+      import yaml
+
+      config_path = Path("/data/homeserver.yaml")
+      server_name = os.environ["SYNAPSE_SERVER_NAME"].strip().lower()
+      db_password = os.environ["POSTGRES_PASSWORD"]
+
+      if server_name == "example.com":
+          raise SystemExit("Edit x-pct-settings.matrix-server-name to your domain before starting.")
+      if db_password == "CHANGE_ME_TO_A_LONG_RANDOM_PASSWORD":
+          raise SystemExit("Replace x-pct-settings.postgres-password with a unique random password before starting.")
+      if not config_path.is_file():
+          raise SystemExit("Synapse config was not generated at /data/homeserver.yaml")
+
+      with config_path.open("r", encoding="utf-8") as handle:
+          config = yaml.safe_load(handle)
+
+      if config.get("server_name", "").lower() != server_name:
+          raise SystemExit(
+              "The existing Synapse server_name differs from the value in Compose. "
+              "Do not change a Matrix server name after initialization."
+          )
+
+      config["database"] = {
+          "name": "psycopg2",
+          "args": {
+              "user": "synapse",
+              "password": db_password,
+              "database": "synapse",
+              "host": "postgres",
+              "port": 5432,
+              "cp_min": 5,
+              "cp_max": 10,
+          },
+      }
+      config["listeners"] = [
+          {
+              "port": 8008,
+              "tls": False,
+              "type": "http",
+              "x_forwarded": False,
+              "bind_addresses": ["0.0.0.0"],
+              "resources": [{"names": ["client"], "compress": False}],
+          }
+      ]
+      config["enable_registration"] = False
+      config["enable_registration_without_verification"] = False
+      config["allow_guest_access"] = False
+      config["report_stats"] = False
+      config["federation_domain_whitelist"] = []
+      config["url_preview_enabled"] = False
+      config["public_baseurl"] = "http://127.0.0.1:8008/"
+      if not config.get("registration_shared_secret"):
+          config["registration_shared_secret"] = secrets.token_urlsafe(48)
+
+      with config_path.open("w", encoding="utf-8") as handle:
+          yaml.safe_dump(config, handle, sort_keys=False, allow_unicode=True)
+
+      print("Synapse initialized for local-only use with PostgreSQL.")
+      PY
+
+      chown -R 991:991 /data
+    environment:
+      SYNAPSE_SERVER_NAME: *matrix-server-name
+      SYNAPSE_REPORT_STATS: "no"
+      POSTGRES_PASSWORD: *postgres-password
+    volumes:
+      - synapse-data:/data
+    networks:
+      - matrix-internal
+
+  synapse:
+    image: matrixdotorg/synapse:v1.167.0
+    restart: unless-stopped
+    user: "991:991"
+    command: ["run"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      synapse-init:
+        condition: service_completed_successfully
+    environment:
+      SYNAPSE_CONFIG_PATH: /data/homeserver.yaml
+    volumes:
+      - synapse-data:/data
+    ports:
+      # Accessible from this computer only. Do not change to 8008:8008.
+      - "127.0.0.1:8008:8008"
+    networks:
+      - matrix-internal
+
+networks:
+  matrix-internal:
+    internal: true
+
+volumes:
+  synapse-data:
+    name: pct-matrix-synapse-data
+  postgres-data:
+    name: pct-matrix-postgres-data
